@@ -13,12 +13,16 @@ namespace ClassKendraAPI.Features.Fees;
 /// <param name="LateFeeAfterDays">Days after the due date before it starts (0 = the day after the due date).</param>
 /// <param name="LateFeeMax">PerDay only: the most per fee. 0 = no limit.</param>
 /// <param name="SiblingDiscountType">None, Percent or Amount — for the 2nd and later child of a family.</param>
-/// <param name="SiblingDiscountHeadId">Null = every fee; otherwise only that fee.</param>
+/// <param name="SiblingDiscountHeadId">Older apps: null = every fee; otherwise only that fee. Ignored when SiblingDiscountHeadIds is sent.</param>
+/// <param name="SiblingDiscountHeadIds">The fees the sibling discount applies to. Empty = every fee.</param>
 public record FeeSettingsDto(int DueDay, int SessionStartMonth, bool RemindBefore, bool RemindOnDue, bool RemindAfter,
     string? LateFeeType = null, int LateFeeAmount = 0, int LateFeeAfterDays = 0, int LateFeeMax = 0,
-    string? SiblingDiscountType = null, int SiblingDiscountValue = 0, string? SiblingDiscountHeadId = null);
+    string? SiblingDiscountType = null, int SiblingDiscountValue = 0, string? SiblingDiscountHeadId = null,
+    string[]? SiblingDiscountHeadIds = null);
 /// <param name="AdmissionFee">The admission fee: one-time, charged only to new admissions (at most one).</param>
-public record FeeHeadDto(string Id, string Name, string Frequency, bool Optional, Dictionary<string, int> Amounts, bool AdmissionFee = false);
+/// <param name="Transport">The school's transport fee (at most one): always optional and monthly, priced by the transport fee plan.</param>
+public record FeeHeadDto(string Id, string Name, string Frequency, bool Optional, Dictionary<string, int> Amounts, bool AdmissionFee = false,
+    bool Transport = false);
 public record FeeSetupDto(FeeSettingsDto? Settings, List<FeeHeadDto> Heads);
 public record FeeSetupRequest(FeeSettingsDto Settings, List<FeeHeadDto> Heads);
 
@@ -58,13 +62,17 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
             .Where(h => !h.IsDeleted && h.Kind == null)   // hidden types (late fee, previous dues…) are never in this list
             .ToListAsync(ct);
 
-        Guid? siblingHead = null;
-        if (!string.IsNullOrEmpty(req.Settings.SiblingDiscountHeadId))
+        // Fees the sibling discount applies to (none = every fee). Older apps send one fee.
+        var siblingRaw = req.Settings.SiblingDiscountHeadIds
+                         ?? (string.IsNullOrEmpty(req.Settings.SiblingDiscountHeadId) ? [] : [req.Settings.SiblingDiscountHeadId]);
+        var siblingHeads = new List<Guid>();
+        foreach (var raw in siblingRaw.Where(r => !string.IsNullOrEmpty(r)).Distinct())
         {
-            if (!Guid.TryParse(req.Settings.SiblingDiscountHeadId, out var sh) || existing.All(e => e.Id != sh))
-                return BadRequest(new { message = "The fee chosen for the sibling discount no longer exists." });
-            siblingHead = sh;
+            if (!Guid.TryParse(raw, out var sh) || existing.All(e => e.Id != sh))
+                return BadRequest(new { message = "A fee chosen for the sibling discount no longer exists." });
+            siblingHeads.Add(sh);
         }
+        var wasTransportHead = existing.FirstOrDefault(e => e.IsTransport)?.Id;
 
         var incomingIds = req.Heads.Where(h => h.Id != "").Select(h => Guid.TryParse(h.Id, out var g) ? g : Guid.Empty).ToHashSet();
         if (incomingIds.Any(id => existing.All(e => e.Id != id)))
@@ -85,20 +93,26 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
         settings.RemindOnDue = req.Settings.RemindOnDue;
         settings.RemindAfter = req.Settings.RemindAfter;
 
+        var siblingRows = await db.SiblingDiscountFeeHeads.ToListAsync(ct);
+        var beforeHeads = string.Join(",", siblingRows.Select(r => r.FeeHeadId).OrderBy(g => g));
         var before = (settings.LateFeeType, settings.LateFeeAmount, settings.LateFeeAfterDays, settings.LateFeeMax,
-                      settings.SiblingDiscountType, settings.SiblingDiscountValue, settings.SiblingDiscountHeadId);
+                      settings.SiblingDiscountType, settings.SiblingDiscountValue, beforeHeads);
         settings.LateFeeType = req.Settings.LateFeeType ?? LateFeeTypes.None;
         settings.LateFeeAmount = settings.LateFeeType == LateFeeTypes.None ? 0 : req.Settings.LateFeeAmount;
         settings.LateFeeAfterDays = req.Settings.LateFeeAfterDays;
         settings.LateFeeMax = settings.LateFeeType == LateFeeTypes.PerDay ? req.Settings.LateFeeMax : 0;
         settings.SiblingDiscountType = req.Settings.SiblingDiscountType ?? "None";
         settings.SiblingDiscountValue = settings.SiblingDiscountType == "None" ? 0 : req.Settings.SiblingDiscountValue;
-        settings.SiblingDiscountHeadId = settings.SiblingDiscountType == "None" ? null : siblingHead;
+        if (settings.SiblingDiscountType == "None") siblingHeads.Clear();
+        settings.SiblingDiscountHeadId = siblingHeads.Count == 1 ? siblingHeads[0] : null;   // kept for older apps
+        db.SiblingDiscountFeeHeads.RemoveRange(siblingRows.Where(r => !siblingHeads.Contains(r.FeeHeadId)));
+        foreach (var h in siblingHeads.Where(h => siblingRows.All(r => r.FeeHeadId != h)))
+            db.SiblingDiscountFeeHeads.Add(new SiblingDiscountFeeHead { TenantId = tenantId, FeeHeadId = h });
         var after = (settings.LateFeeType, settings.LateFeeAmount, settings.LateFeeAfterDays, settings.LateFeeMax,
-                     settings.SiblingDiscountType, settings.SiblingDiscountValue, settings.SiblingDiscountHeadId);
+                     settings.SiblingDiscountType, settings.SiblingDiscountValue, string.Join(",", siblingHeads.OrderBy(g => g)));
         var siblingChanged = before.SiblingDiscountType != after.SiblingDiscountType
                              || before.SiblingDiscountValue != after.SiblingDiscountValue
-                             || before.SiblingDiscountHeadId != after.SiblingDiscountHeadId;
+                             || before.Item7 != after.Item7;
         if (before != after)
             await audit.AddAsync(ClassKendraAPI.Features.Activity.AuditActions.FeeSettingsChanged, "Settings", null,
                 $"Late fee: {LateText(after.LateFeeType, after.LateFeeAmount, after.LateFeeAfterDays, after.LateFeeMax)} · " +
@@ -110,8 +124,11 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
         foreach (var head in removed)
         {
             head.IsDeleted = true;          // soft delete: paid bills still point here
+            head.IsTransport = false;
             head.Students.Clear();
         }
+        // A deleted fee can't stay in the sibling discount's list.
+        db.SiblingDiscountFeeHeads.RemoveRange(db.SiblingDiscountFeeHeads.Local.Where(r => removed.Any(h => h.Id == r.FeeHeadId)).ToList());
         await db.SaveChangesAsync(ct);
 
         if (removed.Count > 0)
@@ -140,8 +157,9 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
 
             head.Name = dto.Name.Trim();
             head.IsAdmissionFee = dto.AdmissionFee;
-            head.Frequency = dto.AdmissionFee ? "OneTime" : dto.Frequency;   // admission fee: once, everyone admitted pays
-            head.IsOptional = !dto.AdmissionFee && dto.Optional;
+            head.IsTransport = dto.Transport && !dto.AdmissionFee;
+            head.Frequency = dto.AdmissionFee ? "OneTime" : head.IsTransport ? "Monthly" : dto.Frequency;   // admission fee: once; transport: monthly
+            head.IsOptional = head.IsTransport || (!dto.AdmissionFee && dto.Optional);
             if (!head.IsOptional) head.Students.Clear();   // everyone pays now; the opt-in list isn't needed
 
             // Amounts per batch: update in place, add new, remove dropped or zero.
@@ -157,6 +175,38 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
         }
 
         await db.SaveChangesAsync(ct);
+
+        // A fee newly marked as transport: a Flat plan (if the school has none yet) and transport periods for the
+        // students ticked for it, from this month — so it keeps charging what it charged before.
+        var transportHead = await db.FeeHeads.Include(h => h.Students)
+            .FirstOrDefaultAsync(h => h.IsTransport && !h.IsDeleted && h.Kind == null, ct);
+        if (transportHead is not null && transportHead.Id != wasTransportHead)
+        {
+            var thisMonth = new DateOnly(Clock.Today.Year, Clock.Today.Month, 1);
+            var byName = await audit.UserNameAsync(ct);
+            if (!await db.TransportFeePlans.AnyAsync(ct))
+            {
+                var sm = settings.SessionStartMonth;
+                db.TransportFeePlans.Add(new TransportFeePlan
+                {
+                    TenantId = tenantId, Model = TransportModels.Flat,
+                    EffectiveFrom = new DateOnly(thisMonth.Month >= sm ? thisMonth.Year : thisMonth.Year - 1, sm, 1),
+                    ByUserId = current.UserId, ByName = byName
+                });
+            }
+            var ticked = transportHead.Students.Where(st => st.IsActive).ToList();
+            var tickedIds = ticked.Select(st => st.Id).ToList();
+            var withPeriod = await db.StudentTransports.Where(t => tickedIds.Contains(t.StudentId) && t.EndDate == null)
+                .Select(t => t.StudentId).ToListAsync(ct);
+            foreach (var st in ticked.Where(st => !withPeriod.Contains(st.Id)))
+                db.StudentTransports.Add(new StudentTransport
+                {
+                    TenantId = tenantId, StudentId = st.Id,
+                    StartDate = st.JoinedOn > thisMonth ? st.JoinedOn : thisMonth,
+                    ByUserId = current.UserId, ByName = byName
+                });
+            await db.SaveChangesAsync(ct);
+        }
         await tx.CommitAsync(ct);
 
         // Raise this month's bills with the new setup (existing bills keep their amounts).
@@ -184,6 +234,7 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
         }
 
         if (r.Heads.Count(h => h.AdmissionFee) > 1) return "There can be only one admission fee.";
+        if (r.Heads.Count(h => h.Transport) > 1) return "Only one fee can be the transport fee.";
 
         var s = r.Settings;
         if (!LateFeeTypes.All.Contains(s.LateFeeType ?? LateFeeTypes.None)) return "Choose a late fee type.";
@@ -225,13 +276,16 @@ public class FeeSetupController(ClassKendraContext db, CurrentUser current, Bill
             .Where(h => !h.IsDeleted && h.Kind == null)
             .OrderBy(h => h.CreatedAt)
             .ToListAsync(ct);
+        var siblingHeads = await db.SiblingDiscountFeeHeads.AsNoTracking().Select(x => x.FeeHeadId).ToListAsync(ct);
 
         return new FeeSetupDto(
             s is null ? null : new FeeSettingsDto(s.DueDay, s.SessionStartMonth, s.RemindBefore, s.RemindOnDue, s.RemindAfter,
                 s.LateFeeType, s.LateFeeAmount, s.LateFeeAfterDays, s.LateFeeMax,
-                s.SiblingDiscountType, s.SiblingDiscountValue, s.SiblingDiscountHeadId?.ToString()),
+                s.SiblingDiscountType, s.SiblingDiscountValue, s.SiblingDiscountHeadId?.ToString(),
+                siblingHeads.Select(g => g.ToString()).ToArray()),
             heads.Select(h => new FeeHeadDto(
                 h.Id.ToString(), h.Name, h.Frequency, h.IsOptional,
-                h.FeeHeadAmounts.ToDictionary(a => a.BatchId.ToString(), a => a.Amount), h.IsAdmissionFee)).ToList());
+                h.FeeHeadAmounts.ToDictionary(a => a.BatchId.ToString(), a => a.Amount), h.IsAdmissionFee,
+                h.IsTransport)).ToList());
     }
 }

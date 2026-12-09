@@ -40,6 +40,9 @@ public record BillPeriod(string Key, string Label);
 /// - Concessions for this head and for "all heads" both apply; percentages first, then fixed amounts;
 ///   never more than the bill. A bill with nothing left to pay (100% concession) is not raised.
 /// - A bill cancelled earlier (student opted out, then back in) is revived when it applies again.
+/// - Transport (the fee marked IsTransport) is priced by TransportPricing from the student's transport periods and the
+///   school's transport fee plan: part of a month when transport starts mid-month (raised with the next month's bills),
+///   whole months after that. Months missed since the session started (a start date entered late) are raised too.
 /// </summary>
 public class BillingService(ClassKendraContext db, CurrentUser current, FamilyService family,
                             ClassKendraAPI.Features.Payments.AdvanceService advances, ILogger<BillingService> log)
@@ -88,7 +91,7 @@ public class BillingService(ClassKendraContext db, CurrentUser current, FamilySe
         var ids = students.Select(s => s.Id).ToList();
 
         // Sibling discount: every child of a family except the first one.
-        var siblingConcession = FamilyService.SiblingConcession(settings);
+        var siblingConcession = await family.SiblingConcessionsAsync(settings, ct);
         var siblings = siblingConcession is null
             ? []
             : await family.SiblingsWithDiscountAsync(students.Select(s => s.ParentPhone).Distinct().ToList(), ct);
@@ -109,6 +112,35 @@ public class BillingService(ClassKendraContext db, CurrentUser current, FamilySe
 
         var periodByHead = heads.ToDictionary(h => h.Id, h => PeriodFor(h.Frequency, monthStart, sessionStart));
         var periodKeys = periodByHead.Values.Select(p => p.Key).Distinct().ToList();
+
+        // Transport: what each student owes for this month and any earlier month of the session not billed yet.
+        var transportHead = heads.FirstOrDefault(h => h.IsTransport);
+        var transportCharges = new Dictionary<Guid, List<TransportCharge>>();
+        if (transportHead is not null)
+        {
+            // From the session start (and always last month, whose part month may still be due), never earlier.
+            var sessionFirst = new DateOnly(monthStart.Month >= sessionStart ? monthStart.Year : monthStart.Year - 1, sessionStart, 1);
+            var periods = (await db.StudentTransports.AsNoTracking().Where(t => ids.Contains(t.StudentId)).ToListAsync(ct))
+                .ToLookup(t => t.StudentId);
+            var plans = await db.TransportFeePlans.AsNoTracking().Include(p => p.Slabs).ToListAsync(ct);
+            foreach (var st in students)
+            {
+                var own = periods[st.Id].ToList();
+                if (own.Count == 0) continue;
+                var flat = transportHead.FeeHeadAmounts.FirstOrDefault(a => a.BatchId == st.BatchId)?.Amount ?? 0;
+                var firstStart = own.Min(t => t.StartDate);
+                var from = new[] { new[] { sessionFirst, monthStart.AddMonths(-1) }.Min(), new DateOnly(firstStart.Year, firstStart.Month, 1), new DateOnly(st.JoinedOn.Year, st.JoinedOn.Month, 1) }.Max();
+                var list = new List<TransportCharge>();
+                for (var m = from; m <= monthStart; m = m.AddMonths(1))
+                {
+                    if (TransportPricing.Price(own, plans, flat, m) is not { } charge) continue;
+                    if (m == monthStart && charge.Days is not null) continue;   // part of this month: billed next month
+                    list.Add(charge);
+                }
+                if (list.Count > 0) transportCharges[st.Id] = list;
+            }
+            periodKeys = periodKeys.Concat(transportCharges.Values.SelectMany(l => l.Select(c => c.Period.Key))).Distinct().ToList();
+        }
 
         // Bills that already exist for these periods (cancelled ones included — they may need reviving).
         var existing = await db.FeeDues
@@ -131,53 +163,77 @@ public class BillingService(ClassKendraContext db, CurrentUser current, FamilySe
 
         foreach (var st in students)
         {
+            var priced = FamilyService.WithSibling(concessions[st.Id], siblings.Contains(st.Id), siblingConcession).ToList();
             foreach (var head in heads)
             {
+                if (head.IsTransport)
+                {
+                    foreach (var c in transportCharges.GetValueOrDefault(st.Id) ?? [])
+                        Bill(st.Id, st.BatchId, head, c.Period, c.Month.ToString("yyyy-MM", En), c.Gross, priced, c);
+                    continue;
+                }
+
                 var gross = head.FeeHeadAmounts.FirstOrDefault(a => a.BatchId == st.BatchId)?.Amount ?? 0;
                 if (gross <= 0) continue;
                 if (head.IsOptional && !optedIn.Contains((st.Id, head.Id))) continue;
                 if (!IsDueIn(head.Frequency, monthStart, sessionStart, st.JoinedOn, st.IsNewAdmission)) continue;
 
-                var period = periodByHead[head.Id];
-                var discount = Discount(gross, FamilyService.WithSibling(concessions[st.Id], siblings.Contains(st.Id), siblingConcession), head.Id);
-                if (gross - discount <= 0) continue;   // full scholarship: nothing to bill
-
-                if (existingByKey.TryGetValue((st.Id, head.Id, period.Key), out var bill))
-                {
-                    if (bill.Status == DueStatus.Cancelled && bill.PaidAmount == 0
-                        && gross - discount - waived.GetValueOrDefault(bill.Id) > 0)   // not waived away by the office
-                    {
-                        discount = Math.Min(gross, discount + waived.GetValueOrDefault(bill.Id));
-                        bill.Status = DueStatus.For(gross - discount, 0);
-                        bill.CancelledAt = null;
-                        bill.GrossAmount = gross;
-                        bill.Discount = discount;
-                        bill.BatchId = st.BatchId;
-                        bill.HeadName = head.Name;
-                        created++;
-                    }
-                    continue;
-                }
-
-                db.FeeDues.Add(new FeeDue
-                {
-                    TenantId = tenantId,
-                    StudentId = st.Id,
-                    BatchId = st.BatchId,
-                    FeeHeadId = head.Id,
-                    HeadName = head.Name,
-                    Period = period.Key,
-                    PeriodLabel = period.Label,
-                    Month = monthKey,
-                    GrossAmount = gross,
-                    Discount = discount,
-                    PaidAmount = 0,
-                    DueDate = dueDate,
-                    Status = DueStatus.For(gross - discount, 0),
-                    CreatedAt = DateTime.UtcNow
-                });
-                created++;
+                Bill(st.Id, st.BatchId, head, periodByHead[head.Id], monthKey, gross, priced, null);
             }
+        }
+
+        // Raises one bill, or revives a cancelled one that applies again.
+        void Bill(Guid studentId, Guid batchId, FeeHead head, BillPeriod period, string billMonth, int gross,
+                  List<StudentConcession> priced, TransportCharge? transport)
+        {
+            var discount = Discount(gross, priced, head.Id);
+            if (gross - discount <= 0) return;   // full scholarship: nothing to bill
+
+            if (existingByKey.TryGetValue((studentId, head.Id, period.Key), out var bill))
+            {
+                if (bill.Status == DueStatus.Cancelled && bill.PaidAmount == 0
+                    && gross - discount - waived.GetValueOrDefault(bill.Id) > 0)   // not waived away by the office
+                {
+                    discount = Math.Min(gross, discount + waived.GetValueOrDefault(bill.Id));
+                    bill.Status = DueStatus.For(gross - discount, 0);
+                    bill.CancelledAt = null;
+                    bill.GrossAmount = gross;
+                    bill.Discount = discount;
+                    bill.BatchId = batchId;
+                    bill.HeadName = head.Name;
+                    if (transport is not null)
+                    {
+                        bill.PeriodLabel = period.Label;
+                        bill.TransportKm = transport.Km;
+                        bill.TransportSlab = transport.Slab;
+                        bill.TransportDays = transport.Days;
+                    }
+                    created++;
+                }
+                return;
+            }
+
+            db.FeeDues.Add(new FeeDue
+            {
+                TenantId = tenantId,
+                StudentId = studentId,
+                BatchId = batchId,
+                FeeHeadId = head.Id,
+                HeadName = head.Name,
+                Period = period.Key,
+                PeriodLabel = period.Label,
+                Month = billMonth,
+                GrossAmount = gross,
+                Discount = discount,
+                PaidAmount = 0,
+                DueDate = dueDate,
+                Status = DueStatus.For(gross - discount, 0),
+                TransportKm = transport?.Km,
+                TransportSlab = transport?.Slab,
+                TransportDays = transport?.Days,
+                CreatedAt = DateTime.UtcNow
+            });
+            created++;
         }
 
         if (created > 0)
@@ -218,7 +274,7 @@ public class BillingService(ClassKendraContext db, CurrentUser current, FamilySe
         var concessions = (await db.StudentConcessions.AsNoTracking()
             .Where(c => ids.Contains(c.StudentId)).ToListAsync(ct)).ToLookup(c => c.StudentId);
         var settings = await db.FeeSettings.AsNoTracking().FirstOrDefaultAsync(ct);
-        var siblingConcession = FamilyService.SiblingConcession(settings);
+        var siblingConcession = await family.SiblingConcessionsAsync(settings, ct);
         var phones = await db.Students.AsNoTracking().Where(s => ids.Contains(s.Id)).Select(s => s.ParentPhone).Distinct().ToListAsync(ct);
         var siblings = siblingConcession is null ? [] : await family.SiblingsWithDiscountAsync(phones, ct);
 
@@ -251,7 +307,7 @@ public class BillingService(ClassKendraContext db, CurrentUser current, FamilySe
     public async Task RepriceFamiliesAsync(IReadOnlyCollection<string> phones, CancellationToken ct)
     {
         var settings = await db.FeeSettings.AsNoTracking().FirstOrDefaultAsync(ct);
-        if (FamilyService.SiblingConcession(settings) is null || phones.Count == 0) return;
+        if (!FamilyService.GivesSiblingDiscount(settings) || phones.Count == 0) return;
         var ids = await db.Students.AsNoTracking().Where(s => phones.Contains(s.ParentPhone)).Select(s => s.Id).ToListAsync(ct);
         if (ids.Count > 1) await RepriceManyAsync(ids, ct);
     }
@@ -265,9 +321,11 @@ public class BillingService(ClassKendraContext db, CurrentUser current, FamilySe
     public async Task<int> MoveThisMonthToBatchAsync(Guid studentId, Guid newBatchId, CancellationToken ct)
     {
         var month = Clock.Today.ToString("yyyy-MM", En);
+        // Transport priced by distance (or for part of a month) doesn't depend on the class: leave it.
         var bills = await db.FeeDues
             .Where(d => d.StudentId == studentId && d.Month == month && d.Kind == null
-                        && d.Status == DueStatus.Pending && d.PaidAmount == 0 && d.BatchId != newBatchId)
+                        && d.Status == DueStatus.Pending && d.PaidAmount == 0 && d.BatchId != newBatchId
+                        && d.TransportSlab == null && d.TransportDays == null)
             .ToListAsync(ct);
         if (bills.Count == 0) return 0;
 

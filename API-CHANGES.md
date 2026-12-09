@@ -15,6 +15,7 @@ Background jobs and the parent pay page switch to one centre with `CurrentUser.A
 | `POST auth/otp`, `POST auth/verify`, `GET auth/me` | `AuthResponse` / `AuthUser` | anyone / signed in |
 | `GET/POST/PUT centre`, `PUT centre/setup-complete`, `PUT centre/message-language` | `Centre` | owner (GET: all) |
 | `GET/POST batches`, `PUT/DELETE batches/{id}` | `Batch` | owner, staff (GET: teachers get theirs) |
+| `POST batches/{id}/sections { sections: [{section, name}], assignments: { studentId: section } }` | `{ batches, moved }` | owner, staff. Adds sections to a class that has none; the first section keeps the class, the others copy its fees and teachers; every student must be given a section |
 | `GET/POST students`, `GET/PUT/DELETE students/{id}` | `Student` | owner, staff (GET: teachers) |
 | `POST students/import`, `POST students/promote` | `ImportResult`, `PromotionResult` | owner, staff / owner |
 | `POST/DELETE students/{id}/concessions[/{cid}]` | `Student` | owner, staff |
@@ -53,7 +54,8 @@ Background jobs and the parent pay page switch to one centre with `CurrentUser.A
 ## Plan rules
 - Trial or paid plan ended (+3 grace days): read-only, every change gets **402** with a message (except login,
   centre settings and billing).
-- Student limit = the plan's MaxStudents. WhatsApp messages count against `Tenants.MessageLimit`, reset monthly.
+- Student limit = the plan's MaxStudents. WhatsApp messages count against `Tenants.MessageLimit`, reset monthly
+  (free trial: `Messages:TrialLimit` for the whole trial, see "WhatsApp limit in the free trial" at the end).
 
 ## Settings (user secrets / Azure App Settings)
 ```
@@ -353,3 +355,18 @@ amounts. Every batch change is recorded in `StudentBatchHistories` and the activ
   search bar on every page (name, parent phone, admission number).
 - The profile page (`/students/{id}`) is open to teachers: details and attendance only, no fees.
 - Slips (fee statement, fee due slip, no-dues certificate) are drawn in the app from `GET students/{id}/fees`.
+
+## WhatsApp limit in the free trial (2026-12-09)
+- A centre on the free trial (`Tenants.PlanCode = 'Trial'`) can send **`Messages:TrialLimit` messages (default 500) for the
+  whole trial**. The count is not reset on the 1st while on the trial. Set it in appsettings / Azure App Settings
+  (`Messages__TrialLimit`); a change applies to every centre on the trial straight away.
+- Paid and Free plans: unchanged, `Tenants.MessageLimit` per month. When a trial centre pays (or a tuition centre moves
+  to Free) its count starts again from 0.
+- Limit reached: the message is not queued, a warning is logged (`WhatsApp limit reached for centre ...`), nothing
+  throws. Automatic reminders stop for the day; absent alerts stop for that sheet.
+- `POST fees/remind`, `POST fees/remind-all`: nothing sent → 400 `{ message, limitReached: true }`. Some sent before the
+  messages ran out → 200 `{ sent, notSent, message }`. `POST messages/{id}/retry` → 400 `{ message, limitReached: true }`.
+  The trial text: "Your free trial's 500 WhatsApp messages are used up. Choose a plan to keep sending messages."
+- `Centre.messagesUsed / messageLimit`: on the trial = whole trial / trial limit; otherwise this month / plan limit.
+  `DashboardInsights` adds `messagesUsed` and `messagesTrial` (`messageLimit` is the limit that applies).
+- No database change.

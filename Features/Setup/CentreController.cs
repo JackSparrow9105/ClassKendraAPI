@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using ClassKendraAPI.Common;
 using ClassKendraAPI.Data;
 using ClassKendraAPI.Data.Entities;
+using ClassKendraAPI.Features.Messages;
 using ClassKendraAPI.Features.Students;
 using ClassKendraAPI.Features.Subscriptions;
 using Microsoft.AspNetCore.Authorization;
@@ -35,10 +36,9 @@ public record MessageSettingsInput(bool SendReceipts, string AbsentAlerts, bool?
 [Route("api/v1/centre")]
 [Authorize]
 [SkipPlanCheck]
-public class CentreController(ClassKendraContext db, CurrentUser current, PlanService plans) : ControllerBase
+public class CentreController(ClassKendraContext db, CurrentUser current, PlanService plans, IConfiguration config) : ControllerBase
 {
     private const int TrialDays = 30;
-    private const int TrialMessageLimit = 500;
 
     /// <summary>GET /centre — null until the owner creates one.</summary>
     [HttpGet]
@@ -62,9 +62,10 @@ public class CentreController(ClassKendraContext db, CurrentUser current, PlanSe
 
         var tenant = new Tenant
         {
-            PlanCode = "Trial",
+            PlanCode = MessageService.TrialPlanCode,
             TrialEndsOn = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(TrialDays)),
-            MessageLimit = TrialMessageLimit,
+            // The trial's messages cover the whole trial (Messages:TrialLimit, read again when counting).
+            MessageLimit = MessageService.TrialLimit(config),
             MessageLanguage = "en",
             CreatedAt = DateTime.UtcNow
         };
@@ -286,17 +287,28 @@ public class CentreController(ClassKendraContext db, CurrentUser current, PlanSe
 
     private static string? NullIfEmpty(string s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
-    private static CentreDto ToDto(Tenant t) => new(
+    /// <summary>
+    /// MessagesUsed / MessageLimit: on the free trial = the whole trial so far / Messages:TrialLimit;
+    /// otherwise this month (a count from an earlier month shows as 0 — it starts again on the next message).
+    /// </summary>
+    private CentreDto ToDto(Tenant t)
+    {
+        var today = Clock.Today;
+        var monthStart = new DateOnly(today.Year, today.Month, 1);
+        var trial = t.PlanCode == MessageService.TrialPlanCode;
+        var used = trial || t.MessagesPeriodStart >= monthStart ? t.MessagesUsed : 0;
+        return new(
         t.Id.ToString(), t.Name, t.OwnerName, t.City, t.InstitutionType,
         ReadSubjects(t.Subjects), t.SizeBand ?? "", t.PlanCode,
         t.TrialEndsOn.ToString("yyyy-MM-dd"),
-        t.MessagesUsed, t.MessageLimit, t.SetupComplete, t.MessageLanguage,
+        used, MessageService.EffectiveLimit(config, t.PlanCode, t.MessageLimit), t.SetupComplete, t.MessageLanguage,
         t.Address ?? "", t.Phone ?? "", t.LogoId?.ToString(),
         t.SendReceipts, t.AbsentAlerts ?? AbsentAlertModes.Every, t.SendAdmissionMessages);
+    }
 
     private static string[] ReadSubjects(string? json)
     {
         try { return string.IsNullOrEmpty(json) ? [] : JsonSerializer.Deserialize<string[]>(json) ?? []; }
         catch { return []; }
     }
-}
+}

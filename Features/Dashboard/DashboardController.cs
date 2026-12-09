@@ -24,13 +24,17 @@ public record DashboardInsights(
     int NewThisMonth, int Overdue, int OverdueCount, int DigitalSharePct,
     int MessagesThisMonth, int MessagesDeliveredPct, int MessageLimit,
     List<TrendPoint> Trend, List<BatchCollection> Batches,
-    List<RecentPayment> RecentPayments, List<ClassToday> ClassesToday);
+    List<RecentPayment> RecentPayments, List<ClassToday> ClassesToday,
+    int MessagesUsed = 0, bool MessagesTrial = false);
+// MessageLimit / MessagesUsed: the limit that applies and what counts against it — on the free trial the
+// whole trial (Messages:TrialLimit) and MessagesTrial = true; otherwise this month and the plan's limit.
 
 [ApiController]
 [Route("api/v1/dashboard")]
 [Authorize(Roles = "Owner,Staff")]
 public class DashboardController(ClassKendraContext db, BillingService billing,
-    ClassKendraAPI.Features.Holidays.HolidayService holidays) : ControllerBase
+    ClassKendraAPI.Features.Holidays.HolidayService holidays,
+    ClassKendraAPI.Features.Messages.MessageService messageService) : ControllerBase
 {
     private const int LateRows = 7;
 
@@ -125,7 +129,7 @@ public class DashboardController(ClassKendraContext db, BillingService billing,
         var messageCount = messages.Sum(m => m.Count);
         var sent = messages.Where(m => m.Status != "Queued").Sum(m => m.Count);
         var delivered = messages.Where(m => m.Status == "Delivered" || m.Status == "Read").Sum(m => m.Count);
-        var messageLimit = await db.Tenants.Select(t => t.MessageLimit).FirstOrDefaultAsync(ct);
+        var (messagesUsed, messageLimit, messagesTrial) = await messageService.UsageAsync(ct);
 
         // Last 6 months: billed = bills raised that month, collected = receipts dated that month.
         var trendStart = monthStart.AddMonths(-5);
@@ -192,7 +196,7 @@ public class DashboardController(ClassKendraContext db, BillingService billing,
             newThisMonth, overdue, overdueCount,
             collected == 0 ? 0 : (int)Math.Round(digital * 100.0 / collected),
             messageCount, sent == 0 ? 0 : (int)Math.Round(delivered * 100.0 / sent), messageLimit,
-            trend, batchCollection, recentPayments, classesToday);
+            trend, batchCollection, recentPayments, classesToday, messagesUsed, messagesTrial);
     }
 }
 

@@ -122,6 +122,12 @@ public class SubscriptionService(ClassKendraContext db, CurrentUser current)
 
         var plan = await db.Plans.FirstAsync(p => p.Code == sub.PlanCode, ct);
         var tenant = await db.Tenants.FirstAsync(t => t.Id == sub.TenantId, ct);
+        // Leaving the free trial: the plan's monthly message count starts from 0 (trial messages don't count against it).
+        if (tenant.PlanCode == ClassKendraAPI.Features.Messages.MessageService.TrialPlanCode)
+        {
+            tenant.MessagesUsed = 0;
+            tenant.MessagesPeriodStart = new DateOnly(today.Year, today.Month, 1);
+        }
         tenant.PlanCode = plan.Code;
         tenant.MessageLimit = plan.MessageLimit;
         tenant.UpdatedAt = DateTime.UtcNow;

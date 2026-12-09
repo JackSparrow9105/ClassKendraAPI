@@ -6,7 +6,9 @@ using Microsoft.EntityFrameworkCore;
 
 namespace ClassKendraAPI.Features.Fees;
 public record RemindInput(string[] StudentIds);
-public record SentResult(int Sent);
+/// <param name="NotSent">Families skipped because the WhatsApp messages ran out part-way (0 otherwise).</param>
+/// <param name="Message">Set when the messages ran out: what to tell the school.</param>
+public record SentResult(int Sent, int NotSent = 0, string? Message = null);
 public record RaiseResult(int Created);
 
 /// <summary>
@@ -19,7 +21,8 @@ public record FeesPage(List<StudentFees> Items, int Total, int Page, int PageSiz
 [ApiController]
 [Route("api/v1/fees")]
 [Authorize(Roles = "Owner,Staff")]
-public class FeesController(ClassKendraContext db, BillingService billing, ReminderService reminders) : ControllerBase
+public class FeesController(ClassKendraContext db, BillingService billing, ReminderService reminders,
+    ClassKendraAPI.Features.Messages.MessageService messages) : ControllerBase
 {
     /// <summary>
     /// GET /fees?month=2026-11&status=Pending|Paid|All&search=&batchId= → StudentFees[] (one row per student)
@@ -137,7 +140,7 @@ public class FeesController(ClassKendraContext db, BillingService billing, Remin
             .Where(g => g != Guid.Empty).Distinct().ToList();
         if (ids.Count == 0) return BadRequest(new { message = "Choose at least one student." });
         if (ids.Count > 2000) return BadRequest(new { message = "Send to at most 2,000 families at a time." });
-        return Result(await reminders.SendManualAsync(ids, ct));
+        return await Result(await reminders.SendManualAsync(ids, ct), ct);
     }
 
     /// <summary>POST /fees/remind-all?month= — every family with something unpaid up to that month.</summary>
@@ -146,7 +149,7 @@ public class FeesController(ClassKendraContext db, BillingService billing, Remin
     {
         var m = string.IsNullOrWhiteSpace(month) ? Clock.Today.ToString("yyyy-MM") : month;
         if (!DateOnly.TryParse(m + "-01", out _)) return BadRequest(new { message = "Choose a valid month." });
-        return Result(await reminders.SendAllAsync(m, ct));
+        return await Result(await reminders.SendAllAsync(m, ct), ct);
     }
 
     /// <summary>POST /fees/raise — raise this month's bills now (the daily job does this too).</summary>
@@ -155,8 +158,16 @@ public class FeesController(ClassKendraContext db, BillingService billing, Remin
     public async Task<ActionResult<RaiseResult>> Raise(CancellationToken ct) =>
         new RaiseResult(await billing.RaiseAsync(null, ct));
 
-    private ActionResult<SentResult> Result(RemindResult r) =>
-        r.LimitReached && r.Sent == 0
-            ? BadRequest(new { message = "This month's WhatsApp messages are used up. Upgrade your plan to send more." })
-            : new SentResult(r.Sent);
+    /// <summary>
+    /// Nothing sent because the messages are used up: 400 with the reason. Some sent before they ran out:
+    /// 200 with how many were not sent and the reason, so the app can say so.
+    /// </summary>
+    private async Task<ActionResult<SentResult>> Result(RemindResult r, CancellationToken ct)
+    {
+        if (!r.LimitReached) return new SentResult(r.Sent);
+        var reason = await messages.LimitReachedMessageAsync(ct);
+        return r.Sent == 0
+            ? BadRequest(new { message = reason, limitReached = true })
+            : new SentResult(r.Sent, r.NotSent, reason);
+    }
 }

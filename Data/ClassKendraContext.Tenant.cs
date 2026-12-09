@@ -51,6 +51,7 @@ public partial class ClassKendraContext
 		ConfigureAdmissions(modelBuilder);   // admission numbers + confirmations (ClassKendraContext.Admissions.cs)
 		ConfigureAudit(modelBuilder);
 		ConfigureMoney(modelBuilder);   // advance, refunds, adjustments, opening balance, late fee, siblings (ClassKendraContext.Money.cs)   // cancelled payments, activity log, students leaving (ClassKendraContext.Audit.cs)
+		ConfigureTransport(modelBuilder);   // transport fee plans, slabs, student transport, sibling discount fees (ClassKendraContext.Transport.cs)
 		ConfigureStaffAttendance(modelBuilder);   // staff attendance, leave, app notifications (ClassKendraContext.StaffAttendance.cs)
 	}
 }

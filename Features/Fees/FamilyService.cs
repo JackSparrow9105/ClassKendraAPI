@@ -31,28 +31,44 @@ public class FamilyService(ClassKendraContext db)
             .ToHashSet();
     }
 
-    /// <summary>The centre's sibling discount as a concession, or null when the centre doesn't give one.</summary>
-    public static StudentConcession? SiblingConcession(FeeSetting? s)
+    /// <summary>Does the centre give a sibling discount at all?</summary>
+    public static bool GivesSiblingDiscount(FeeSetting? s) =>
+        s is not null && s.SiblingDiscountValue > 0 && s.SiblingDiscountType is "Percent" or "Amount";
+
+    /// <summary>
+    /// The centre's sibling discount as concessions (one per fee it applies to, or one for every fee),
+    /// or null when the centre doesn't give one. The fees come from SiblingDiscountFeeHeads.
+    /// </summary>
+    public async Task<List<StudentConcession>?> SiblingConcessionsAsync(FeeSetting? s, CancellationToken ct)
     {
-        if (s is null || s.SiblingDiscountValue <= 0 || s.SiblingDiscountType is not ("Percent" or "Amount")) return null;
-        return new StudentConcession
+        if (!GivesSiblingDiscount(s)) return null;
+        var heads = await db.SiblingDiscountFeeHeads.AsNoTracking().Select(x => x.FeeHeadId).ToListAsync(ct);
+        return SiblingConcessions(s, heads);
+    }
+
+    /// <summary>Same as SiblingConcessionsAsync, with the fees already loaded (empty = every fee).</summary>
+    public static List<StudentConcession>? SiblingConcessions(FeeSetting? s, IReadOnlyCollection<Guid> headIds)
+    {
+        if (!GivesSiblingDiscount(s)) return null;
+        StudentConcession Make(Guid? headId) => new()
         {
             Reason = SiblingReason,
             Note = "Automatic sibling discount",
-            Kind = s.SiblingDiscountType,
+            Kind = s!.SiblingDiscountType,
             Value = s.SiblingDiscountType == "Percent" ? Math.Min(100, s.SiblingDiscountValue) : s.SiblingDiscountValue,
-            FeeHeadId = s.SiblingDiscountHeadId
+            FeeHeadId = headId
         };
+        return headIds.Count == 0 ? [Make(null)] : headIds.Distinct().Select(h => Make(h)).ToList();
     }
 
     /// <summary>
     /// The concessions to price a student's bills with: their own, plus the automatic sibling discount when it applies
     /// (and they don't already have a manual "Sibling" discount).
     /// </summary>
-    public static IEnumerable<StudentConcession> WithSibling(IEnumerable<StudentConcession> own, bool isSibling, StudentConcession? sibling)
+    public static IEnumerable<StudentConcession> WithSibling(IEnumerable<StudentConcession> own, bool isSibling, IReadOnlyList<StudentConcession>? sibling)
     {
         var list = own.ToList();
-        if (isSibling && sibling is not null && list.All(c => c.Reason != SiblingReason)) list.Add(sibling);
+        if (isSibling && sibling is { Count: > 0 } && list.All(c => c.Reason != SiblingReason)) list.AddRange(sibling);
         return list;
     }
 

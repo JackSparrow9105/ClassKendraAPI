@@ -6,7 +6,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace ClassKendraAPI.Features.Fees;
 
-public record RemindResult(int Sent, int Skipped, bool LimitReached);
+/// <param name="NotSent">Families not reminded because the WhatsApp messages ran out (part of Skipped).</param>
+public record RemindResult(int Sent, int Skipped, bool LimitReached, int NotSent = 0);
 
 /// <summary>
 /// Fee reminders on WhatsApp — one message per family (same parent phone) with everything the children owe.
@@ -125,8 +126,9 @@ public class ReminderService(ClassKendraContext db, MessageService messages, Fee
                 balance, oldest, views.PayLink(first.PayToken), ct);
             if (!ok)
             {
-                skipped += families.Count - sent - skipped;
-                return new(sent, skipped, true);
+                // Messages used up (trial total or monthly limit): stop here, nothing is thrown.
+                var notSent = families.Count - sent - skipped;
+                return new(sent, skipped + notSent, true, notSent);
             }
 
             foreach (var d in owing.SelectMany(x => x.Dues).Where(d => countAgainst.Contains(d.Id))) d.RemindersSent++;

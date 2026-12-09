@@ -14,8 +14,9 @@ namespace ClassKendraAPI.Features.Students;
 /// <param name="AdmissionNo">Optional: the student's number in the school register. Empty = made automatically.</param>
 /// <param name="PreviousDues">Optional: what the student owed before ClassKendra (₹). Becomes a "Previous dues" fee.</param>
 /// <param name="AdvancePaid">Optional: what the parent had already paid ahead (₹). Used on the next fees.</param>
+/// <param name="ParentName">Optional (the quick-add table sends it; the Excel import doesn't).</param>
 public record StudentImportRow(string Name, string ParentPhone, string BatchName, string? AdmissionNo = null,
-    int? PreviousDues = null, int? AdvancePaid = null);
+    int? PreviousDues = null, int? AdvancePaid = null, string? ParentName = null);
 public record ImportSkip(int Row, string Reason);
 public record ImportResult(int Added, List<ImportSkip> Skipped);
 
@@ -83,7 +84,7 @@ public class StudentToolsController(ClassKendraContext db, CurrentUser current, 
             {
                 TenantId = tenantId,
                 Name = name,
-                ParentName = "",
+                ParentName = Clip(r.ParentName, 80),
                 ParentPhone = phone,
                 BatchId = batchId,
                 JoinedOn = Clock.Today,
@@ -193,6 +194,12 @@ public class StudentToolsController(ClassKendraContext db, CurrentUser current, 
         var movedIds = students.Where(s => s.IsActive && !keepBack.Contains(s.Id)).Select(s => s.Id).ToList();
         if (movedIds.Count > 0) await billing.RaiseAsync(movedIds, ct);
         return new PromotionResult(moved, left, kept);
+    }
+
+    private static string Clip(string? v, int max)
+    {
+        var t = (v ?? "").Trim();
+        return t.Length > max ? t[..max] : t;
     }
 
     private static string Norm(string v) =>

@@ -65,10 +65,16 @@ public class PlanService(ClassKendraContext db)
             if (free is not null)
             {
                 // First time we notice: put the centre on the Free plan and its message limit.
+                // The monthly count starts from 0 (messages used in the trial don't count against it).
                 if (tenant.PlanCode != PlanStates.FreePlanCode)
+                {
+                    var monthStart = new DateOnly(today.Year, today.Month, 1);
                     await db.Tenants.ExecuteUpdateAsync(u => u
                         .SetProperty(t => t.PlanCode, PlanStates.FreePlanCode)
-                        .SetProperty(t => t.MessageLimit, free.MessageLimit), ct);
+                        .SetProperty(t => t.MessageLimit, free.MessageLimit)
+                        .SetProperty(t => t.MessagesUsed, 0)
+                        .SetProperty(t => t.MessagesPeriodStart, monthStart), ct);
+                }
                 return _cached = new PlanState(PlanStates.Free, PlanStates.FreePlanCode, free.Name, null, free.MaxStudents);
             }
         }

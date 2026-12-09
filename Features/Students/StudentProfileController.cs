@@ -86,7 +86,7 @@ public class StudentProfileController(ClassKendraContext db, CurrentUser current
         var heads = await db.FeeHeads.AsNoTracking().Include(h => h.FeeHeadAmounts)
             .Where(h => !h.IsDeleted && h.Kind == null).ToListAsync(ct);
         var concessions = await db.StudentConcessions.AsNoTracking().Where(c => c.StudentId == id).ToListAsync(ct);
-        var siblingConcession = FamilyService.SiblingConcession(settings);
+        var siblingConcession = await family.SiblingConcessionsAsync(settings, ct);
         var isSibling = siblingConcession is not null && (await family.SiblingsWithDiscountAsync([s.ParentPhone], ct)).Contains(id);
         var priced = FamilyService.WithSibling(concessions, isSibling, siblingConcession).ToList();
         var billed = (await db.FeeDues.AsNoTracking().Where(d => d.StudentId == id && d.Status != DueStatus.Cancelled)
@@ -99,11 +99,34 @@ public class StudentProfileController(ClassKendraContext db, CurrentUser current
         var sessionStart = new DateOnly(today.Month >= settings.SessionStartMonth ? today.Year : today.Year - 1, settings.SessionStartMonth, 1);
         var sessionEnd = sessionStart.AddMonths(12);
 
+        // Transport: from the student's transport periods and the plan in force each month (a scheduled rate change included).
+        var transportPeriods = await db.StudentTransports.AsNoTracking().Where(t => t.StudentId == id).ToListAsync(ct);
+        var transportPlans = await db.TransportFeePlans.AsNoTracking().Include(p => p.Slabs).ToListAsync(ct);
+
         var list = new List<UpcomingFee>();
+        void AddTransport(ClassKendraAPI.Data.Entities.FeeHead h, DateOnly month, DateOnly billedIn)
+        {
+            var flat = h.FeeHeadAmounts.FirstOrDefault(a => a.BatchId == s.BatchId)?.Amount ?? 0;
+            if (TransportPricing.Price(transportPeriods, transportPlans, flat, month) is not { } c) return;
+            if (billedIn == month && c.Days is not null) return;              // part month: billed the month after
+            if (billedIn != month && c.Days is null) return;                  // only a part month is billed later
+            if (billed.Contains((h.Id, c.Period.Key))) return;
+            var discount = BillingService.Discount(c.Gross, priced, h.Id);
+            if (c.Gross - discount <= 0) return;
+            var due = new DateOnly(billedIn.Year, billedIn.Month, Math.Clamp((int)settings.DueDay, 1, 28));
+            list.Add(new UpcomingFee(h.Name, c.Period.Label, c.Period.Key, due.ToString("yyyy-MM-dd"), c.Gross, discount, c.Gross - discount));
+        }
+
         for (var month = thisMonth.AddMonths(1); month < sessionEnd; month = month.AddMonths(1))
         {
             foreach (var h in heads)
             {
+                if (h.IsTransport)
+                {
+                    AddTransport(h, month.AddMonths(-1), month);   // the part month before, raised this month
+                    AddTransport(h, month, month);
+                    continue;
+                }
                 var gross = h.FeeHeadAmounts.FirstOrDefault(a => a.BatchId == s.BatchId)?.Amount ?? 0;
                 if (gross <= 0 || (h.IsOptional && !optedIn.Contains(h.Id))) continue;
                 if (!BillingService.IsDueIn(h.Frequency, month, settings.SessionStartMonth, s.JoinedOn, s.IsNewAdmission)) continue;

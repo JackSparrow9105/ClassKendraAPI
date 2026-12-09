@@ -31,7 +31,10 @@ public static class MessageStatus
 
 /// <summary>
 /// Puts WhatsApp messages in the outbox (Messages table). OutboxWorker sends them.
-/// Every message counts against the centre's monthly limit; when the limit is reached nothing is queued.
+/// Every message counts against the centre's limit; when the limit is reached nothing is queued (and a warning is logged).
+///   Paid / Free plan: Tenants.MessageLimit per month (the count starts again on the 1st).
+///   Free trial (Tenants.PlanCode = "Trial"): Messages:TrialLimit (appsettings, default 500) for the WHOLE trial —
+///   no monthly reset, so a trial that runs across two months can't send twice the amount.
 ///
 /// Texts match core/messages/templates.ts in the Angular app. Each one must be an approved
 /// template in Meta Business Manager (English "en" and Hindi "hi"); the parameters are listed
@@ -47,18 +50,44 @@ public static class MessageStatus
 /// They end with the footer "Powered by ClassKendra", and fee_reminder_free has no payment link
 /// (parameters: the same as fee_reminder without the link; text ends "Please pay at the centre.").
 /// </summary>
-public class MessageService(ClassKendraContext db, CurrentUser current, IConfiguration config, PlanService plans)
+public class MessageService(ClassKendraContext db, CurrentUser current, IConfiguration config, PlanService plans,
+                            ILogger<MessageService> log)
 {
     public const string FreeFooter = "Powered by ClassKendra";
 
+    /// <summary>Tenants.PlanCode while the centre is on its free trial (demo).</summary>
+    public const string TrialPlanCode = "Trial";
+
+    /// <summary>Used when appsettings has no Messages:TrialLimit.</summary>
+    public const int DefaultTrialLimit = 500;
+
     private (string Name, string Lang)? _centre;
 
-    public async Task<(int Used, int Limit)> UsageAsync(CancellationToken ct)
+    /// <summary>WhatsApp messages a centre can send during its whole free trial (appsettings Messages:TrialLimit).</summary>
+    public static int TrialLimit(IConfiguration config) =>
+        config.GetValue<int?>("Messages:TrialLimit") is int n && n >= 0 ? n : DefaultTrialLimit;
+
+    /// <summary>The limit that applies to a centre: the trial total while on the trial, else the plan's monthly limit.</summary>
+    public static int EffectiveLimit(IConfiguration config, string? planCode, int messageLimit) =>
+        planCode == TrialPlanCode ? TrialLimit(config) : messageLimit;
+
+    /// <summary>What to tell the centre when its messages are used up.</summary>
+    public static string LimitReachedMessage(IConfiguration config, string? planCode) =>
+        planCode == TrialPlanCode
+            ? $"Your free trial's {TrialLimit(config):N0} WhatsApp messages are used up. Choose a plan to keep sending messages."
+            : "This month's WhatsApp messages are used up. Upgrade your plan to send more.";
+
+    /// <summary>Messages used and the limit. Trial = whole trial so far; otherwise this month.</summary>
+    public async Task<(int Used, int Limit, bool Trial)> UsageAsync(CancellationToken ct)
     {
         await ResetMonthIfNeeded(ct);
-        var t = await db.Tenants.AsNoTracking().Select(x => new { x.MessagesUsed, x.MessageLimit }).FirstAsync(ct);
-        return (t.MessagesUsed, t.MessageLimit);
+        var t = await db.Tenants.AsNoTracking().Select(x => new { x.MessagesUsed, x.MessageLimit, x.PlanCode }).FirstAsync(ct);
+        return (t.MessagesUsed, EffectiveLimit(config, t.PlanCode, t.MessageLimit), t.PlanCode == TrialPlanCode);
     }
+
+    /// <summary>The "used up" text for this centre (trial or monthly wording).</summary>
+    public async Task<string> LimitReachedMessageAsync(CancellationToken ct) =>
+        LimitReachedMessage(config, await db.Tenants.AsNoTracking().Select(t => t.PlanCode).FirstOrDefaultAsync(ct));
 
     /// <summary>The centre's message settings (receipts on/off, absent alert rule).</summary>
     public async Task<(bool SendReceipts, string AbsentAlerts)> SettingsAsync(CancellationToken ct)
@@ -241,7 +270,11 @@ public class MessageService(ClassKendraContext db, CurrentUser current, IConfigu
         }
 
         await ResetMonthIfNeeded(ct);
-        if (!await CountOne(ct)) return false;
+        if (!await CountOne(ct))
+        {
+            log.LogWarning("WhatsApp limit reached for centre {Tenant}: {Type} to {Phone} not queued", tenantId, type, to);
+            return false;
+        }
 
         db.Messages.Add(new Message
         {
@@ -263,17 +296,25 @@ public class MessageService(ClassKendraContext db, CurrentUser current, IConfigu
         return true;
     }
 
-    private async Task<bool> CountOne(CancellationToken ct) =>
-        await db.Tenants
-            .Where(t => t.MessagesUsed < t.MessageLimit)
+    /// <summary>Adds one to the count, in one UPDATE so two requests can't both take the last message.</summary>
+    private async Task<bool> CountOne(CancellationToken ct)
+    {
+        var trialLimit = TrialLimit(config);
+        return await db.Tenants
+            .Where(t => t.MessagesUsed < (t.PlanCode == TrialPlanCode ? trialLimit : t.MessageLimit))
             .ExecuteUpdateAsync(u => u.SetProperty(t => t.MessagesUsed, t => t.MessagesUsed + 1), ct) == 1;
+    }
 
-    /// <summary>The count starts again on the 1st of every month.</summary>
+    /// <summary>
+    /// The count starts again on the 1st of every month — except on the free trial, where it covers the whole trial.
+    /// (A trial centre that moves to a plan or to Free starts again from 0 on its next message.)
+    /// </summary>
     private Task<int> ResetMonthIfNeeded(CancellationToken ct)
     {
         var today = Clock.Today;
         var monthStart = new DateOnly(today.Year, today.Month, 1);
         return db.Tenants
+            .Where(t => t.PlanCode != TrialPlanCode)
             .Where(t => t.MessagesPeriodStart == null || t.MessagesPeriodStart < monthStart)
             .ExecuteUpdateAsync(u => u
                 .SetProperty(t => t.MessagesUsed, 0)

@@ -22,7 +22,8 @@ public record StudentDto(
     string Id, string Name, string ParentName, string ParentPhone, string BatchId,
     string JoinedOn, bool Active, string[] OptionalHeadIds, ConcessionDto[] Concessions,
     string? AdmissionNo = null, bool? AdmissionMessageSent = null, bool IsNewAdmission = false,
-    string? LeftOn = null, string? LeftReason = null, string? LeftNote = null, bool RemindAfterLeaving = false);
+    string? LeftOn = null, string? LeftReason = null, string? LeftNote = null, bool RemindAfterLeaving = false,
+    StudentTransportDto[]? Transport = null);
 
 /// <summary>One page of students. NewCount = new admissions this session among ALL matching students (for the "New admissions · 12" chip).</summary>
 public record StudentPage(List<StudentDto> Items, int Total, int Page, int PageSize, int NewCount);
@@ -45,11 +46,21 @@ public record RejoinInput(string? BatchId);
 /// <param name="WaiveAdmissionFee">POST, new admissions only: don't charge this student the admission fee.</param>
 /// <param name="ChargeNewBatchThisMonth">PUT, when the batch changes: true = this month's unpaid fees are re-priced at the
 /// new batch's amounts. Default false = this month stays at the old batch's fees and the new fees start next month.</param>
+/// <param name="TransportStart">When the transport fee is ticked and transport isn't running yet: first day (yyyy-MM-dd).
+/// Empty = the joining date (POST) or today (PUT).</param>
+/// <param name="TransportKm">How far the student lives (km, one decimal). Needed when the school charges transport by distance.
+/// On PUT a different km for a student already on transport applies from this month.</param>
 public record StudentInput(
     string Name, string? ParentName, string ParentPhone, string BatchId,
     string? JoinedOn, string[]? OptionalHeadIds, bool? SendConfirmation = null,
     string? AdmissionNo = null, bool? IsNewAdmission = null, bool? WaiveAdmissionFee = null,
-    bool? ChargeNewBatchThisMonth = null);
+    bool? ChargeNewBatchThisMonth = null, string? TransportStart = null, decimal? TransportKm = null);
+
+/// <param name="StartDate">start: first day on transport (yyyy-MM-dd).</param>
+/// <param name="DistanceKm">start / distance: km.</param>
+/// <param name="FromMonth">distance: "yyyy-MM", this month or later.</param>
+/// <param name="EndDate">stop: last day on transport (yyyy-MM-dd). That month is charged in full.</param>
+public record TransportInput(string? StartDate, decimal? DistanceKm, string? FromMonth, string? EndDate);
 
 public record ConcessionInput(string Reason, string? Note, string? FeeHeadId, string Kind, int Value);
 
@@ -57,7 +68,7 @@ public record ConcessionInput(string Reason, string? Note, string? FeeHeadId, st
 [Route("api/v1/students")]
 [Authorize]
 public class StudentsController(ClassKendraContext db, CurrentUser current, BillingService billing, PlanService plans,
-                                AdmissionService admissions, AuditService audit) : ControllerBase
+                                AdmissionService admissions, AuditService audit, StudentTransportService transport) : ControllerBase
 {
     private static readonly string[] Reasons = ["Sibling", "Staff child", "Scholarship", "Other"];
     private static readonly string[] LeftReasons = ["Left", "Transferred", "PassedOut", "Removed"];
@@ -142,7 +153,7 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
         var s = await WithDetails().AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct);
         if (s is null || (current.Role == "Teacher" && !await TeacherCanSee(s.BatchId, ct)))
             return NotFound(new { message = "Student not found." });
-        return ToDto(s);
+        return ToDto(s) with { Transport = (await transport.ListAsync(s, ct)).ToArray() };
     }
 
     /// <summary>POST /students</summary>
@@ -167,6 +178,20 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
         var (typedNo, noError) = await admissions.CheckTypedAsync(input.AdmissionNo, null, ct);
         if (noError is not null) return BadRequest(new { message = noError });
 
+        // Transport ticked: when it starts and how far they live.
+        var transportHead = await transport.TransportHeadAsync(ct);
+        var wantsTransport = transportHead is not null && clean!.OptionalHeadIds.Contains(transportHead.Id);
+        var transportStart = clean!.JoinedOn;
+        if (wantsTransport)
+        {
+            if (!string.IsNullOrWhiteSpace(input.TransportStart) && !DateOnly.TryParse(input.TransportStart, out transportStart))
+                return BadRequest(new { message = "Enter a valid transport start date." });
+            if (transportStart < clean.JoinedOn) return BadRequest(new { message = "Transport can't start before the joining date." });
+            if (StudentTransportService.CheckKm(input.TransportKm) is { } kmError) return BadRequest(new { message = kmError });
+            if (input.TransportKm is null && await transport.NeedsDistanceAsync(transportStart, ct))
+                return BadRequest(new { message = "Enter how far the student lives (km): transport is charged by distance." });
+        }
+
         Apply(s, clean!);
         s.IsNewAdmission = input.IsNewAdmission ?? true;
         s.AdmissionNo = typedNo;
@@ -176,13 +201,15 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
 
         db.Students.Add(s);
         await db.SaveChangesAsync(ct);
+        if (wantsTransport && await transport.StartAsync(s, transportStart, input.TransportKm, ct) is { } transportError)
+            return BadRequest(new { message = transportError });
         await billing.RaiseAsync([s.Id], ct);   // this month's bills (admission fee only for new admissions)
         await billing.RepriceFamiliesAsync([s.ParentPhone], ct);   // a brother or sister may now get the sibling discount
 
         // New admissions: WhatsApp admission confirmation with the fees due now (the centre can turn these off).
         var sent = s.IsNewAdmission && input.SendConfirmation != false
                    && await admissions.SendConfirmationAsync(s.Id, force: false, ct);
-        return ToDto(s) with { AdmissionMessageSent = s.IsNewAdmission ? sent : null };
+        return ToDto(s) with { AdmissionMessageSent = s.IsNewAdmission ? sent : null, Transport = (await transport.ListAsync(s, ct)).ToArray() };
     }
 
     /// <summary>POST /students/{id}/admission-message — send the admission confirmation again → { sent }.</summary>
@@ -211,7 +238,20 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
         var (typedNo, noError) = await admissions.CheckTypedAsync(input.AdmissionNo, id, ct);
         if (noError is not null) return BadRequest(new { message = noError });
 
-        var droppedHeads = s.FeeHeads.Select(h => h.Id).Except(clean!.OptionalHeadIds).ToList();
+        // Transport isn't simply cancelled when unticked: it stops today (this month stays charged in full).
+        var transportHead = await transport.TransportHeadAsync(ct);
+        var hadTransport = transportHead is not null && await db.StudentTransports.AnyAsync(t => t.StudentId == id && t.EndDate == null, ct);
+        var wantsTransport = transportHead is not null && clean!.OptionalHeadIds.Contains(transportHead.Id);
+        var transportStart = Clock.Today;
+        if (wantsTransport)
+        {
+            if (!string.IsNullOrWhiteSpace(input.TransportStart) && !DateOnly.TryParse(input.TransportStart, out transportStart))
+                return BadRequest(new { message = "Enter a valid transport start date." });
+            if (StudentTransportService.CheckKm(input.TransportKm) is { } kmError) return BadRequest(new { message = kmError });
+        }
+
+        var droppedHeads = s.FeeHeads.Select(h => h.Id).Except(clean!.OptionalHeadIds)
+            .Where(h => h != transportHead?.Id).ToList();
         var oldBatch = s.BatchId;
         var oldPhone = s.ParentPhone;
         // Marked as an existing student after all: the unpaid admission fee goes too.
@@ -227,6 +267,15 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
         await db.SaveChangesAsync(ct);
 
         if (droppedHeads.Count > 0) await CancelUnpaidBills(s.Id, droppedHeads, ct);
+
+        string? transportError = null;
+        if (wantsTransport && !hadTransport)
+            transportError = await transport.StartAsync(s, transportStart, input.TransportKm, ct);
+        else if (wantsTransport && input.TransportKm is decimal km)
+            transportError = await transport.ChangeDistanceAsync(s, km, Clock.Today, ct);
+        else if (!wantsTransport && hadTransport)
+            (transportError, _) = await transport.StopAsync(s, Clock.Today, ct);
+        if (transportError is not null) return BadRequest(new { message = transportError });
 
         var moved = clean.BatchId != oldBatch;
         if (moved)
@@ -248,7 +297,7 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
             await billing.MoveThisMonthToBatchAsync(s.Id, clean.BatchId, ct);
         await billing.RaiseAsync([s.Id], ct);   // newly chosen optional fees / fees only the new batch has
         if (oldPhone != clean.Phone) await billing.RepriceFamiliesAsync([oldPhone, clean.Phone], ct);   // both families changed
-        return ToDto(s);
+        return ToDto(s) with { Transport = (await transport.ListAsync(s, ct)).ToArray() };
     }
 
     /// <summary>
@@ -347,6 +396,7 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
                 waiveReason, new { Total = waived, Bills = waivedBills }, ct);
 
         await db.SaveChangesAsync(ct);
+        await transport.StopAsync(s, leftOn, ct, log: false, untick: false);   // transport ends with the last day
         await tx.CommitAsync(ct);
 
         await billing.RepriceFamiliesAsync([s.ParentPhone], ct);   // the "first child" may be another one now
@@ -390,6 +440,15 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
             null, null, ct);
         await db.SaveChangesAsync(ct);
 
+        // Was on transport when they left: it starts again today, at the last distance.
+        if (await transport.TransportHeadAsync(ct) is { } th && s.FeeHeads.Any(h => h.Id == th.Id)
+            && !await db.StudentTransports.AnyAsync(t => t.StudentId == s.Id && (t.EndDate == null || t.EndDate >= Clock.Today), ct))
+        {
+            var lastKm = await db.StudentTransports.Where(t => t.StudentId == s.Id).OrderByDescending(t => t.StartDate)
+                .Select(t => t.DistanceKm).FirstOrDefaultAsync(ct);
+            await transport.StartAsync(s, Clock.Today < s.JoinedOn ? s.JoinedOn : Clock.Today, lastKm, ct);
+        }
+
         await billing.RaiseAsync([s.Id], ct);   // this month's bills (a bill cancelled when they left is revived)
         await billing.RepriceFamiliesAsync([s.ParentPhone], ct);
         return ToDto(s);
@@ -407,6 +466,66 @@ public class StudentsController(ClassKendraContext db, CurrentUser current, Bill
         if (!active) return NoContent();
         var result = await Leave(id, new LeaveInput(null, "Left", null, "Keep", null, true), ct);
         return result.Result ?? NoContent();   // a refusal (with its message) is passed on
+    }
+
+    /// <summary>GET /students/{id}/transport → StudentTransport[] (current or upcoming first, then earlier ones).</summary>
+    [HttpGet("{id:guid}/transport")]
+    [Authorize(Roles = "Owner,Staff")]
+    public async Task<ActionResult<List<StudentTransportDto>>> Transport(Guid id, CancellationToken ct)
+    {
+        var s = await db.Students.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (s is null) return NotFound(new { message = "Student not found." });
+        return await transport.ListAsync(s, ct);
+    }
+
+    /// <summary>
+    /// POST /students/{id}/transport/{action} → Student
+    ///   start     { startDate, distanceKm }  transport from that day (earlier months of the session are billed now)
+    ///   distance  { distanceKm, fromMonth }  a new distance from the 1st of that month (this month or later)
+    ///   stop      { endDate }                last day; that month is charged in full, later unpaid bills are cancelled
+    /// </summary>
+    [HttpPost("{id:guid}/transport/{action}")]
+    [Authorize(Roles = "Owner,Staff")]
+    public async Task<ActionResult<StudentDto>> ChangeTransport(Guid id, string action, TransportInput input, CancellationToken ct)
+    {
+        var s = await WithDetails().FirstOrDefaultAsync(x => x.Id == id, ct);
+        if (s is null) return NotFound(new { message = "Student not found." });
+        if (!s.IsActive) return BadRequest(new { message = $"{s.Name} has left. Bring them back first." });
+
+        string? error;
+        switch (action.ToLowerInvariant())
+        {
+            case "start":
+                var start = Clock.Today;
+                if (!string.IsNullOrWhiteSpace(input.StartDate) && !DateOnly.TryParse(input.StartDate, out start))
+                    return BadRequest(new { message = "Enter a valid start date." });
+                error = await transport.StartAsync(s, start, input.DistanceKm, ct);
+                break;
+            case "distance":
+                if (input.DistanceKm is not decimal km) return BadRequest(new { message = "Enter the new distance in km." });
+                var from = Clock.Today;
+                if (!string.IsNullOrWhiteSpace(input.FromMonth)
+                    && !DateOnly.TryParseExact(input.FromMonth + "-01", "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out from))
+                    return BadRequest(new { message = "Choose the month the new distance applies from." });
+                error = await transport.ChangeDistanceAsync(s, km, from, ct);
+                break;
+            case "stop":
+                var end = Clock.Today;
+                if (!string.IsNullOrWhiteSpace(input.EndDate) && !DateOnly.TryParse(input.EndDate, out end))
+                    return BadRequest(new { message = "Enter a valid last day." });
+                if (!await db.StudentTransports.AnyAsync(t => t.StudentId == id && t.EndDate == null, ct))
+                    return BadRequest(new { message = $"{s.Name} doesn't use transport now." });
+                (error, _) = await transport.StopAsync(s, end, ct);
+                break;
+            default:
+                return NotFound(new { message = "Unknown transport change." });
+        }
+        if (error is not null) return BadRequest(new { message = error });
+
+        db.ChangeTracker.Clear();
+        await billing.RaiseAsync([id], ct);   // missed months (a start date in the past) and this month at the new price
+        var fresh = await WithDetails().AsNoTracking().FirstAsync(x => x.Id == id, ct);
+        return ToDto(fresh) with { Transport = (await transport.ListAsync(fresh, ct)).ToArray() };
     }
 
     private static string ReasonText(string reason) => reason switch

@@ -23,6 +23,8 @@ public static class AuditActions
     public const string DataExported = "DataExported";
     public const string PromotionUndone = "PromotionUndone";
     public const string PaymentRestored = "PaymentRestored";
+    public const string TransportPlanChanged = "TransportPlanChanged";
+    public const string TransportChanged = "TransportChanged";
 
     public static readonly string[] All =
         [PaymentCancelled, StudentLeft, StudentRejoined, FeesWaived, HolidayAdded, HolidayRemoved, CheckInRadiusChanged,

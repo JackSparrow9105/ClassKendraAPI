@@ -82,7 +82,7 @@ public class MessagesController(ClassKendraContext db, MessageService messages) 
         if (m is null) return NotFound(new { message = "Message not found." });
         if (m.Status != MessageStatus.Failed) return ToDto(m);
         if (!await messages.RetryAsync(m, ct))
-            return BadRequest(new { message = "This month's WhatsApp messages are used up. Upgrade your plan to send more." });
+            return BadRequest(new { message = await messages.LimitReachedMessageAsync(ct), limitReached = true });
         return ToDto(m);
     }
 
