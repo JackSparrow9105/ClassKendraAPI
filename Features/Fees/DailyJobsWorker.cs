@@ -8,7 +8,8 @@ namespace ClassKendraAPI.Features.Fees;
 /// <summary>
 /// Once a day for every centre:
 ///  1. raise this month's bills (safe to repeat — catches new months, new students, missed runs), then late fees
-///  2. after 10:00 IST, send automatic fee reminders (only while the centre's plan is active)
+///  2. after 10:00 IST, send automatic fee reminders (only while the centre's plan is active), and remind the owner
+///     7 and 1 days before the ClassKendra plan or free trial ends (PlanRenewalService)
 /// Checks every 30 minutes; each job runs once per IST day per app start (and both are safe to repeat).
 /// </summary>
 public class DailyJobsWorker(IServiceScopeFactory scopes, ILogger<DailyJobsWorker> log) : BackgroundService
@@ -44,6 +45,7 @@ public class DailyJobsWorker(IServiceScopeFactory scopes, ILogger<DailyJobsWorke
                         if (await sp.GetRequiredService<PlanService>().IsActiveAsync(stop))
                             await sp.GetRequiredService<ReminderService>().SendAutomaticAsync(stop);
                     }, "reminders", stop);
+                    await ForEachCentre(sp => sp.GetRequiredService<PlanRenewalService>().SendAsync(stop), "plan reminders", stop);
                     _remindedOn = today;
                 }
             }

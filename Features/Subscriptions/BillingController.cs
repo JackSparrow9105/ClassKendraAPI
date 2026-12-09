@@ -110,6 +110,46 @@ public class SubscriptionService(ClassKendraContext db, CurrentUser current)
 
         if (sub.Status == PlanStates.Active) return true;
 
+        sub.PaidVia ??= PaidVia.Razorpay;
+        await StartPeriodAsync(sub, string.Equals(sub.Cycle, "Yearly", StringComparison.OrdinalIgnoreCase) ? 12 : 1, ct);
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    /// <summary>
+    /// Admin screen: the school paid by cash / bank transfer / UPI to us (or gets time free). Adds `months` of the plan
+    /// after the current paid period (or from today). The centre must be the current tenant (TenantScope).
+    /// </summary>
+    public async Task<Subscription> ActivateManualAsync(string planCode, int months, int amount, string paidVia,
+        string? note, CancellationToken ct)
+    {
+        if (current.TenantId is not Guid tenantId) throw new InvalidOperationException("No centre chosen");
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var sub = new Subscription
+        {
+            TenantId = tenantId,
+            PlanCode = planCode,
+            Cycle = months % 12 == 0 ? "Yearly" : "Monthly",
+            Amount = amount,
+            Status = SubscriptionService.Created,
+            PaidVia = paidVia,
+            Note = string.IsNullOrWhiteSpace(note) ? null : note.Trim()[..Math.Min(note.Trim().Length, 200)],
+            CreatedAt = DateTime.UtcNow
+        };
+        db.Subscriptions.Add(sub);
+        await StartPeriodAsync(sub, months, ct);
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return sub;
+    }
+
+    /// <summary>
+    /// Switches the plan on for `months`, starting the day after the last paid period ends (renewing early adds time)
+    /// or today. Sets the centre's plan and message limit. Caller saves.
+    /// </summary>
+    private async Task StartPeriodAsync(Subscription sub, int months, CancellationToken ct)
+    {
         var today = Clock.Today;
         var lastEnd = await db.Subscriptions
             .Where(s => s.Status == PlanStates.Active && s.CurrentPeriodEnd != null)
@@ -118,7 +158,7 @@ public class SubscriptionService(ClassKendraContext db, CurrentUser current)
 
         sub.Status = PlanStates.Active;
         sub.CurrentPeriodStart = start;
-        sub.CurrentPeriodEnd = start.AddMonths(string.Equals(sub.Cycle, "Yearly", StringComparison.OrdinalIgnoreCase) ? 12 : 1).AddDays(-1);
+        sub.CurrentPeriodEnd = start.AddMonths(months).AddDays(-1);
 
         var plan = await db.Plans.FirstAsync(p => p.Code == sub.PlanCode, ct);
         var tenant = await db.Tenants.FirstAsync(t => t.Id == sub.TenantId, ct);
@@ -131,9 +171,19 @@ public class SubscriptionService(ClassKendraContext db, CurrentUser current)
         tenant.PlanCode = plan.Code;
         tenant.MessageLimit = plan.MessageLimit;
         tenant.UpdatedAt = DateTime.UtcNow;
-
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        return true;
     }
+}
+
+/// <summary>Subscriptions.PaidVia: how a plan was paid (Database/2026-12-11-plan-admin-renewals.sql).</summary>
+public static class PaidVia
+{
+    public const string Razorpay = "Razorpay";
+    public const string Cash = "Cash";
+    public const string Bank = "Bank";
+    public const string Upi = "UPI";
+    public const string Cheque = "Cheque";
+    /// <summary>Given free by the admin (no payment).</summary>
+    public const string Free = "Free";
+
+    public static readonly string[] Manual = [Cash, Bank, Upi, Cheque, Free];
 }

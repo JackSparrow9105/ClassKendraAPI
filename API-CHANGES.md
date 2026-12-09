@@ -370,3 +370,21 @@ amounts. Every batch change is recorded in `StudentBatchHistories` and the activ
 - `Centre.messagesUsed / messageLimit`: on the trial = whole trial / trial limit; otherwise this month / plan limit.
   `DashboardInsights` adds `messagesUsed` and `messagesTrial` (`messageLimit` is the limit that applies).
 - No database change.
+
+## Admin screen for plans, and plan-ending reminders (2026-12-11)
+Database: run `Database/2026-12-11-plan-admin-renewals.sql` once, before deploying (adds `Subscriptions.PaidVia`, `Subscriptions.Note`,
+message type `PlanRenewal`).
+- **Admins** = mobile numbers in appsettings `Admin:Phones` (Azure: `Admin__Phones__0`, `Admin__Phones__1`, ...). Read at startup.
+  `AuthUser.isAdmin` tells the app. Everyone else gets 404 from `/admin/*`.
+- `GET admin/schools?search=` → `AdminSchool[]` · `GET admin/schools/{id}` → `{ school, payments }` · `GET admin/plans`
+- `POST admin/schools/{id}/activate { plan, months (1–36), amount, paidVia: Cash|Bank|UPI|Cheque|Free, note }`: adds the
+  months after the current paid period (or from today), same as an online renewal. Saved as a Subscription (Cycle Yearly when
+  months is a multiple of 12), plan + message limit set, trial message count reset.
+- `POST admin/schools/{id}/extend-trial { days (1–90) }`: only while the school is on its trial (no paid plan yet).
+- **Plan-ending reminders:** the daily job (after 10:00 IST) sends the owner(s) a WhatsApp on the days in
+  `Plans:RenewalReminderDays` (default 7 and 1 days before the paid plan or free trial ends). Template `plan_ending`
+  (English): centre, plan text ("free trial" / "School 200 plan"), end date ("Thu, 5 November"), link (`/plans?renew=1`).
+  These don't count against the school's WhatsApp limit. At most one round per centre per day.
+- `GET centre` adds `planState` (Trial/Active/Expired/Free), `planEndsOn`, `planCycle`. The app shows "Plan ends in N days ·
+  Renew" from 7 days before, and a one-tap Renew button (same plan and cycle) on the Plans page.
+- Razorpay plan payments now save `PaidVia = 'Razorpay'`.

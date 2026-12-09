@@ -18,7 +18,10 @@ public record CentreDto(
     string[] Subjects, string SizeBand, string Plan, string TrialEndsOn,
     int MessagesUsed, int MessageLimit, bool SetupComplete, string MessageLanguage,
     string Address, string Phone, string? LogoId,
-    bool SendReceipts, string AbsentAlerts, bool SendAdmissionMessages);
+    bool SendReceipts, string AbsentAlerts, bool SendAdmissionMessages,
+    string? PlanState = null, string? PlanEndsOn = null, string? PlanCycle = null);
+// PlanState / PlanEndsOn / PlanCycle (GET /centre only): Trial, Active, Expired or Free; the trial's or paid plan's
+// last day; Monthly / Yearly of the latest paid period (the app's "Renew" button and plan-ending banner use them).
 
 /// <param name="Address">Optional. Null = leave as it is (older app versions don't send it); "" = clear.</param>
 /// <param name="Phone">Optional, same rule as Address.</param>
@@ -45,9 +48,18 @@ public class CentreController(ClassKendraContext db, CurrentUser current, PlanSe
     public async Task<ActionResult<CentreDto?>> Get(CancellationToken ct)
     {
         // Moves a tuition centre whose trial has ended onto the Free plan before we read it.
-        if (current.TenantId is not null) await plans.GetAsync(ct);
+        var state = current.TenantId is not null ? await plans.GetAsync(ct) : null;
         var tenant = await db.Tenants.FirstOrDefaultAsync(ct);   // filter = only my centre
-        return tenant is null ? Ok(null) : ToDto(tenant);
+        if (tenant is null) return Ok(null);
+        var cycle = await db.Subscriptions.AsNoTracking()
+            .Where(s => s.Status == PlanStates.Active && s.CurrentPeriodEnd != null)
+            .OrderByDescending(s => s.CurrentPeriodEnd).Select(s => s.Cycle).FirstOrDefaultAsync(ct);
+        return ToDto(tenant) with
+        {
+            PlanState = state?.State,
+            PlanEndsOn = state?.EndsOn?.ToString("yyyy-MM-dd"),
+            PlanCycle = cycle
+        };
     }
 
     /// <summary>POST /centre — setup step 1 (first time only).</summary>

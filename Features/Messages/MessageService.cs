@@ -18,6 +18,8 @@ public static class MessageTypes
     public const string Admission = "Admission";
     public const string LeaveRequest = "LeaveRequest";
     public const string LeaveAnswer = "LeaveAnswer";
+    /// <summary>To the owner: the ClassKendra plan or free trial ends soon. Not counted against the centre's limit.</summary>
+    public const string PlanRenewal = "PlanRenewal";
 }
 
 public static class MessageStatus
@@ -227,6 +229,22 @@ public class MessageService(ClassKendraContext db, CurrentUser current, IConfigu
         return await QueueAsync(null, staffName, staffPhone, MessageTypes.LeaveAnswer, "leave_rejected", [dates, why, org], no, lang, ct);
     }
 
+    /// <summary>
+    /// To the owner, 7 and 1 days before the plan or free trial ends (PlanRenewalService). English only, like staff_invite.
+    /// Template plan_ending: centre, plan ("free trial" / "School 200 plan"), end date, link. Doesn't use up the
+    /// centre's WhatsApp messages (it's our message, and must still go out when the trial's 500 are used).
+    /// </summary>
+    public async Task<bool> QueuePlanRenewalAsync(string ownerName, string ownerPhone, string planText, DateOnly endsOn,
+        CancellationToken ct)
+    {
+        var (org, _) = await Centre(ct);
+        var link = $"{(config["App:PublicUrl"] ?? "").TrimEnd('/')}/plans?renew=1";
+        var date = LongDate(endsOn);
+        var text = $"Your ClassKendra {planText} for {org} ends on {date}. Renew in a minute so nothing stops: {link}";
+        return await QueueAsync(null, ownerName, ownerPhone, MessageTypes.PlanRenewal, "plan_ending",
+            [org, planText, date, link], text, "en", ct, countAgainstLimit: false);
+    }
+
     public async Task<bool> QueueStaffInviteAsync(string name, string phone, CancellationToken ct)
     {
         var (org, _) = await Centre(ct);
@@ -255,9 +273,9 @@ public class MessageService(ClassKendraContext db, CurrentUser current, IConfigu
     private static string LongDate(DateOnly d) =>
         d.ToString("ddd, d MMMM", System.Globalization.CultureInfo.InvariantCulture);
 
-    /// <summary>False when the monthly message limit is used up.</summary>
+    /// <summary>False when the message limit is used up (unless countAgainstLimit is false).</summary>
     private async Task<bool> QueueAsync(Guid? studentId, string name, string phone, string type,
-        string template, string[] parameters, string text, string lang, CancellationToken ct)
+        string template, string[] parameters, string text, string lang, CancellationToken ct, bool countAgainstLimit = true)
     {
         if (current.TenantId is not Guid tenantId) return false;
         if (Phone.Normalise(phone) is not { } to) return false;
@@ -270,7 +288,7 @@ public class MessageService(ClassKendraContext db, CurrentUser current, IConfigu
         }
 
         await ResetMonthIfNeeded(ct);
-        if (!await CountOne(ct))
+        if (countAgainstLimit && !await CountOne(ct))
         {
             log.LogWarning("WhatsApp limit reached for centre {Tenant}: {Type} to {Phone} not queued", tenantId, type, to);
             return false;

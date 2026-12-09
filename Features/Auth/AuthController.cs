@@ -21,8 +21,9 @@ public record DeviceRequest(string DeviceToken);
 /// HasPin: an app PIN is set. PinRequired: owner and office staff must set one (teachers may skip).
 /// Email: verified backup email for login codes when the phone doesn't work (null = none).
 /// </summary>
+/// <param name="IsAdmin">ClassKendra admin (appsettings Admin:Phones): the app shows the Admin screen.</param>
 public record AuthUserDto(string Id, string Phone, string Name, string Role, string? TenantId, string[] BatchIds,
-    bool HasPin, bool PinRequired, string? Email);
+    bool HasPin, bool PinRequired, string? Email, bool IsAdmin = false);
 
 /// <summary>DeviceToken is only sent when the app should store a new one; null = keep the one you have.</summary>
 public record AuthResponse(string Token, AuthUserDto User, string? DeviceToken);
@@ -272,5 +273,6 @@ public class AuthController(ClassKendraContext db, OtpService otp, TokenService 
         user.Role == "Teacher" ? user.Batches.Select(b => b.Id.ToString()).ToArray() : [],
         user.PinHash is not null,
         PinRequired(user),
-        user.Email);
+        user.Email,
+        ClassKendraAPI.Features.Admin.AdminAccess.IsAdminPhone(user.Phone));
 }

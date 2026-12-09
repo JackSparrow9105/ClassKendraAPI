@@ -98,6 +98,7 @@ builder.Services.AddScoped<ClassKendraAPI.Features.Holidays.HolidayService>();  
 builder.Services.AddScoped<MessageService>();
 builder.Services.AddScoped<PlanService>();
 builder.Services.AddScoped<SubscriptionService>();
+builder.Services.AddScoped<PlanRenewalService>();
 builder.Services.AddScoped<OnlinePaymentService>();
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddSingleton<FirebaseTokenValidator>();   // SMS login via Firebase (off until Firebase:ProjectId is set)
@@ -129,6 +130,7 @@ builder.Services.AddProblemDetails(o => o.CustomizeProblemDetails = ctx =>
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
+ClassKendraAPI.Features.Admin.AdminAccess.Load(app.Configuration);   // Admin:Phones
 
 app.UseForwardedHeaders();
 
